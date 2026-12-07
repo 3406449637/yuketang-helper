@@ -1,15 +1,18 @@
 // ==UserScript==
 // @name         雨课堂刷课助手（视频队列 + 自动讨论 + 作业）
 // @namespace    https://changjiang.yuketang.cn/
-// @version      2.1.0
-// @description  雨课堂刷课助手：视频 2 倍速串行队列、自动讨论、AI 作业助手；支持 OpenAI/Responses/Anthropic/Gemini 等接口，作业提交前双次作答一致性检查与人工审核。
+// @version      2.2.5
+// @description  雨课堂视频队列、自动讨论、AI 作业和考试助手；支持 OpenAI/Responses/Anthropic/Gemini 等接口，考试默认手动交卷。
 // @author       ZCode
 // @match        https://changjiang.yuketang.cn/pro/lms/*/studycontent*
 // @match        https://changjiang.yuketang.cn/v2/web/studentLog*
 // @match        https://changjiang.yuketang.cn/ai-workspace/lms-graph/*/video/*
 // @match        https://changjiang.yuketang.cn/ai-workspace/lms-graph/*/forum/*
 // @match        https://changjiang.yuketang.cn/ai-workspace/lms-graph/*/exercise/*
+// @match        https://changjiang-exam.yuketang.cn/*
 // @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @connect      *
 // @run-at       document-idle
 // ==/UserScript==
@@ -17,9 +20,12 @@
 (function () {
   'use strict';
 
-  if (window.top !== window.self) return;
+  const EXAM_HOST = 'changjiang-exam.yuketang.cn';
+  const onExamHost = location.hostname === EXAM_HOST;
+  const embedded = window.top !== window.self;
+  if (embedded && !onExamHost) return;
 
-  const VERSION = '2.1.0';
+  const VERSION = '2.2.5';
   const STORAGE_PREFIX = 'ykt-video-queue-v1';
   const WORKER_NAME = 'ykt-video-queue-worker';
   const WORKER_HASH = 'ykt-video-queue';
@@ -36,6 +42,10 @@
 
   const DISCUSSION_STORAGE_PREFIX = 'ykt-discussion-queue-v1';
   const DISCUSSION_CONFIG_KEY = 'ykt-discussion-config-v1';
+  const EXAM_AI_CONFIG_KEY = 'ykt-exam-ai-config-v1';
+  const EXAM_PANEL_ID = 'ykt-exam-assistant';
+  const EXAM_QUESTIONS = '.exam-main--content .subject-item';
+  const EXAM_DIALOGS = 'dialog[open], [role="dialog"], [aria-modal="true"], .el-message-box__wrapper, .el-dialog__wrapper';
   const DISCUSSION_WORKER_NAME = 'ykt-discussion-queue-worker';
   const DISCUSSION_WORKER_HASH = 'ykt-discussion-queue';
   const DISCUSSION_WORKER_SESSION_KEY = 'ykt-discussion-queue-worker-mode';
@@ -148,10 +158,16 @@
     console.info(`[雨课堂视频队列] v${VERSION} 已加载：${location.href}`);
   } catch (_) {}
 
+  if (onExamHost) {
+    watchExamRoute();
+    return;
+  }
+
   const page = detectPage();
   if (!page) return;
 
   if (page.kind === 'course') {
+    shareExamAIConfig(loadDiscussionConfig());
     initCoursePage(page);
     initDiscussionCoursePage(page);
     initHomeworkCoursePage(page);
@@ -651,8 +667,18 @@
   }
 
   function saveDiscussionConfig(config) {
+    const normalized = normalizeDiscussionConfig(config);
     try {
-      localStorage.setItem(DISCUSSION_CONFIG_KEY, JSON.stringify(normalizeDiscussionConfig(config)));
+      localStorage.setItem(DISCUSSION_CONFIG_KEY, JSON.stringify(normalized));
+    } catch (_) {}
+    shareExamAIConfig(normalized);
+  }
+
+  function shareExamAIConfig(config) {
+    if (typeof GM_setValue !== 'function') return;
+    const { format, apiUrl, apiKey, model, extraHeaders } = config;
+    try {
+      GM_setValue(EXAM_AI_CONFIG_KEY, { format, apiUrl, apiKey, model, extraHeaders });
     } catch (_) {}
   }
 
@@ -4187,6 +4213,7 @@
     const ui = createHomeworkCoursePanel();
     const channel = createHomeworkChannel();
 
+    initCourseExamList(ui.refs, coursePage.classroomId);
     bindHomeworkCourseEvents();
     fillHomeworkConfigForm();
     renderHomeworkCourse();
@@ -5833,6 +5860,14 @@
             <summary>待做作业 <span data-ref="queueCount"></span></summary>
             <ol class="queueList" data-ref="queueList"></ol>
           </details>
+          <details class="queueBox" data-ref="examBox">
+            <summary>考试列表 <span data-ref="examCount"></span></summary>
+            <ul class="queueList courseExamList" data-ref="examList"></ul>
+            <div class="hint" data-ref="examNote" role="status"></div>
+            <div class="actions">
+              <button type="button" data-ref="examFilter">打开试卷筛选</button>
+            </div>
+          </details>
           <details class="configBox" data-ref="configBox">
             <summary>AI 设置（与讨论队列共用）</summary>
             <div class="configGrid">
@@ -5886,6 +5921,787 @@
     }
 
     return { host, shadow, panel, refs };
+  }
+
+  function courseExamLink(anchor) {
+    try {
+      const url = new URL(anchor.getAttribute('href'), location.href);
+      if (url.protocol !== 'https:') return null;
+      if (url.hostname === EXAM_HOST && /^\/(?:exam|cover|start|result|report)(?:\/|$)/.test(url.pathname)) return url;
+      if (url.origin === location.origin && /^\/(?:v\/exam|v2\/web\/(?:studentExam|studentQuiz))(?:\/|$)/.test(url.pathname)) return url;
+    } catch (_) {}
+    return null;
+  }
+
+  function collectCourseExams() {
+    const cardSelector = '.study-unit, .leaf-detail, .activity-card, .log-card, [data-type="exam"], [data-activity-type="exam"]';
+    const titleSelector = '.name-text, .activity-title, .log-title, [data-exam-title], h2, h3, h4';
+    const isType = (value) => /^(?:考试|试卷)$/.test(cleanText(value));
+    const entries = new Map();
+    const add = (card, title, badge) => {
+      if (!examVisible(title)) return;
+      const anchors = title.matches('a[href]') ? [title] : [...card.querySelectorAll('a[href]')];
+      const anchor = anchors.find((link) => examVisible(link) && courseExamLink(link));
+      const target = anchor || title;
+      let name = cleanText(title.innerText);
+      if (badge && title.contains(badge)) {
+        const type = cleanText(badge.innerText);
+        if (name.startsWith(type)) name = cleanText(name.slice(type.length));
+        else if (name.endsWith(type)) name = cleanText(name.slice(0, -type.length));
+      }
+      if (!name) return;
+      const deadline = normalizeMultiline(card.innerText).match(/(?:考核截止时间|截止时间|截止日期)\s*[:：]?\s*([^\n]+)/)?.[1];
+      const key = anchor ? courseExamLink(anchor).href : target;
+      if (!entries.has(key)) entries.set(key, { name, deadline: cleanText(deadline), target });
+    };
+
+    const tags = 'span, small, i, b, label, div';
+    for (const card of document.querySelectorAll(cardSelector)) {
+      const title = card.querySelector(titleSelector);
+      const badge = Array.from(card.querySelectorAll(tags)).find((element) => isType(element.textContent) && examVisible(element));
+      if (title && (badge || card.matches('[data-type="exam"], [data-activity-type="exam"]'))) add(card, title, badge);
+    }
+
+    for (const badge of document.querySelectorAll(tags)) {
+      if (!isType(badge.textContent) || !examVisible(badge) || badge.closest(cardSelector) ||
+          badge.closest('button, label, [role="tab"], .el-radio-button, .el-tabs__item')) continue;
+      let card = badge.parentElement;
+      for (let depth = 0; card && card !== document.body && depth < 5; depth += 1, card = card.parentElement) {
+        if (!/考核截止时间|考试时间|得分|已交卷/.test(card.innerText)) continue;
+        const titles = Array.from(card.querySelectorAll(titleSelector)).filter((title) =>
+          !title.querySelector(titleSelector) && examVisible(title) && !isType(title.innerText));
+        if (titles.length > 1) break;
+        const title = titles[0] || badge.nextElementSibling || badge.parentElement.nextElementSibling;
+        if (!title || !card.contains(title) || title.querySelector(titleSelector)) continue;
+        add(card, title, badge);
+        break;
+      }
+    }
+
+    for (const anchor of document.querySelectorAll('a[href*="exam"], a[href*="studentExam"], a[href*="studentQuiz"]')) {
+      if (!examVisible(anchor) || !courseExamLink(anchor)) continue;
+      const card = anchor.closest(cardSelector) || anchor;
+      add(card, card.querySelector(titleSelector) || anchor);
+    }
+    return [...entries.values()];
+  }
+
+  function courseExamFilter() {
+    const labels = 'button, a, label, [role="tab"], [role="button"], .el-tabs__item, .el-radio-button__inner';
+    const matches = (element) => cleanText(element.innerText) === '试卷' && examEnabled(element);
+    const direct = Array.from(document.querySelectorAll(labels)).find(matches);
+    if (direct) return direct;
+    return Array.from(document.querySelectorAll('span, div')).find((element) =>
+      cleanText(element.textContent) === '试卷' && matches(element) &&
+      Array.from(element.parentElement?.children || []).some((sibling) => cleanText(sibling.textContent) === '公告'));
+  }
+
+  function initCourseExamList(refs, classroomId) {
+    let entries = [];
+    let signature = '';
+    let refreshTimer = null;
+    const inStudentLog = () => location.pathname.startsWith('/v2/web/studentLog');
+    const refresh = () => {
+      entries = collectCourseExams();
+      const next = JSON.stringify(entries.map(({ name, deadline, target }) => [name, deadline, examEnabled(target)]));
+      if (next === signature) return;
+      signature = next;
+      refs.examCount.textContent = `(${entries.length})`;
+      refs.examNote.textContent = entries.length ? '' : '当前页面暂无试卷。可打开试卷筛选查看。';
+      refs.examNote.hidden = entries.length > 0;
+      refs.examList.replaceChildren(...entries.map(({ name, deadline, target }, index) => {
+        const row = document.createElement('li');
+        const content = document.createElement('div');
+        content.className = 'courseExamInfo';
+        const title = document.createElement('div');
+        title.textContent = name;
+        content.append(title);
+        if (deadline) {
+          const meta = document.createElement('div');
+          meta.className = 'meta';
+          meta.textContent = `截止 ${deadline}`;
+          content.append(meta);
+        }
+        const open = document.createElement('button');
+        open.type = 'button';
+        open.textContent = '打开';
+        open.setAttribute('aria-label', `打开 ${name}`);
+        open.disabled = !examEnabled(target);
+        open.addEventListener('click', () => {
+          const entry = entries[index];
+          if (!entry || !examEnabled(entry.target)) {
+            refresh();
+            return;
+          }
+          shareExamAIConfig(loadDiscussionConfig());
+          entry.target.click();
+        });
+        row.append(content, open);
+        return row;
+      }));
+    };
+    const observer = new MutationObserver(() => {
+      if (refreshTimer !== null) return;
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        refresh();
+      }, 100);
+    });
+    const updateObserver = () => {
+      observer.disconnect();
+      clearTimeout(refreshTimer);
+      refreshTimer = null;
+      if (!refs.examBox.open) return;
+      refresh();
+      observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'href', 'disabled', 'aria-disabled'] });
+    };
+    refs.examBox.addEventListener('toggle', updateObserver);
+    refs.examFilter.addEventListener('click', () => {
+      const filter = courseExamFilter();
+      if (filter) {
+        filter.click();
+        refresh();
+        return;
+      }
+      if (!inStudentLog()) {
+        const url = new URL(`/v2/web/studentLog/${classroomId}`, location.origin);
+        const params = new URLSearchParams(location.search);
+        for (const key of ['university_id', 'platform_id']) {
+          if (params.has(key)) url.searchParams.set(key, params.get(key));
+        }
+        url.searchParams.set('classroom_id', classroomId);
+        location.assign(url.href);
+        return;
+      }
+      refs.examNote.textContent = '尚未找到页面上的「试卷」筛选。';
+      refs.examNote.hidden = false;
+    });
+  }
+
+  function currentExamId() {
+    const match = location.pathname.match(/^\/exam\/(\d+)(?:\/(.+))?\/?$/);
+    if (!match || ((embedded || match[2]) && !document.querySelector(EXAM_QUESTIONS))) return '';
+    return match[1];
+  }
+
+  function watchExamRoute() {
+    let activeId = '';
+    let removePanel;
+    const refresh = () => {
+      const showingInFrame = !embedded && Array.from(document.querySelectorAll('iframe')).some((frame) =>
+        examVisible(frame) && frame.contentDocument?.getElementById(EXAM_PANEL_ID));
+      const examId = showingInFrame ? '' : currentExamId();
+      if (examId === activeId) return;
+      removePanel?.();
+      activeId = examId;
+      removePanel = examId ? initExamPage(examId) : null;
+    };
+    refresh();
+    window.setInterval(refresh, 500);
+  }
+
+  function initExamPage(examId) {
+    const host = document.createElement('div');
+    host.id = EXAM_PANEL_ID;
+    host.style.cssText = 'position:fixed;right:18px;top:80px;z-index:2147483647;width:min(332px,calc(100vw - 24px));';
+    const shadow = host.attachShadow({ mode: 'closed' });
+    shadow.innerHTML = `
+      <style>${panelCss()}</style>
+      <section class="panel">
+        <div class="header">
+          <div class="brand">AI 考试助手</div>
+          <button type="button" class="iconBtn" data-act="collapse" aria-label="收起或展开">−</button>
+        </div>
+        <div class="body">
+          <label class="checkRow"><input type="checkbox" data-ref="auto">全部答完后自动交卷</label>
+          <div class="actions">
+            <button type="button" class="primary" data-ref="start">AI 完成考试</button>
+            <button type="button" data-ref="stop" disabled>暂停</button>
+          </div>
+          <div class="message" data-ref="status" role="status">进入作答页后启动。已有答案会保留。</div>
+        </div>
+      </section>`;
+    const mount = () => (document.fullscreenElement || document.documentElement).appendChild(host);
+    mount();
+    document.addEventListener('fullscreenchange', mount);
+    console.info(`[雨课堂考试助手] v${VERSION} 面板已加载`);
+    const start = shadow.querySelector('[data-ref="start"]');
+    const stop = shadow.querySelector('[data-ref="stop"]');
+    const auto = shadow.querySelector('[data-ref="auto"]');
+    const status = shadow.querySelector('[data-ref="status"]');
+    const ui = { shadow, panel: shadow.querySelector('.panel') };
+    const collapse = shadow.querySelector('[data-act="collapse"]');
+    const collapseKey = 'ykt-exam-panel-collapsed';
+    try {
+      if (sessionStorage.getItem(collapseKey) === '1') {
+        ui.panel.classList.add('collapsed');
+        collapse.textContent = '+';
+      }
+    } catch (_) {}
+    collapse.addEventListener('click', () => toggleCollapse(ui, collapseKey));
+    let paused = false;
+
+    const updateStartLabel = () => {
+      const total = auto.checked ? examItems().length : 0;
+      start.textContent = total && examCardProgress(total)?.complete ? '自动交卷' : 'AI 完成考试';
+    };
+    auto.addEventListener('change', updateStartLabel);
+    stop.addEventListener('click', () => {
+      paused = true;
+      stop.disabled = true;
+      status.textContent = '正在暂停，已填答案会保留。';
+    });
+
+    start.addEventListener('click', async () => {
+      start.disabled = true;
+      stop.disabled = false;
+      paused = false;
+      const checkActive = () => {
+        if (paused) throw new Error('已暂停。再次启动会继续处理空题。');
+        if (currentExamId() !== examId) throw new Error('已离开这份试卷。');
+      };
+      const run = () => completeExam({
+        checkActive,
+        autoSubmit: () => auto.checked,
+        showStatus: (message) => { status.textContent = message; },
+      });
+      try {
+        if (navigator.locks?.request) {
+          await navigator.locks.request(`ykt-exam:${examId}`, { ifAvailable: true }, async (lock) => {
+            if (!lock) throw new Error('这份试卷正在另一个标签页处理。');
+            await run();
+          });
+        } else {
+          await run();
+        }
+      } catch (error) {
+        status.textContent = error.message || String(error);
+      } finally {
+        stop.disabled = true;
+        start.disabled = false;
+        updateStartLabel();
+      }
+    });
+    return () => {
+      paused = true;
+      document.removeEventListener('fullscreenchange', mount);
+      host.remove();
+    };
+  }
+
+  function examVisible(element) {
+    return !!element?.getClientRects().length && getComputedStyle(element).visibility === 'visible';
+  }
+
+  function examEnabled(element) {
+    return examVisible(element) && !element.closest(':disabled, [disabled], [aria-disabled="true"], .is-disabled, .disabled');
+  }
+
+  function examItems() {
+    return Array.from(document.querySelectorAll(EXAM_QUESTIONS)).filter(examVisible);
+  }
+
+  function examDialogs() {
+    return Array.from(document.querySelectorAll(EXAM_DIALOGS)).filter(examVisible);
+  }
+
+  function examVerdict(value) {
+    if (typeof value === 'boolean') return value;
+    if (typeof value !== 'string') return null;
+    const text = cleanText(value.normalize('NFKC'))
+      .replace(/[\uFE0E\uFE0F]/g, '')
+      .replace(/^[AB][.、:)]\s*/i, '')
+      .replace(/[。.!]$/, '')
+      .replace(/^[√✓✔✅×✗✘✕✖❌]\s*(?=\S)/u, '');
+    if (/^(?:对|正确|是|true|correct|yes|√|✓|✔|✅)$/i.test(text)) return true;
+    if (/^(?:错|错误|否|false|incorrect|no|×|✗|✘|✕|✖|❌)$/i.test(text)) return false;
+    return null;
+  }
+
+  function examJudgementDisplay(option) {
+    const row = option.closest('li');
+    return row && row.querySelectorAll('label, [role="radio"], button').length <= 1 ? row : option;
+  }
+
+  function examJudgementOptions(root) {
+    const body = root.querySelector('.item-body') || root;
+    const candidates = Array.from(body.querySelectorAll('label, [role="radio"], button, [role="button"], input[type="radio"]'))
+      .filter((option) => examVisible(option) && (option.matches('label, [role="radio"], input[type="radio"]') ||
+        examJudgementOptionVerdict(option) !== null || option.querySelector('svg, img')));
+    return candidates.filter((option) => !candidates.some((other) => other !== option && other.contains(option)));
+  }
+
+  function examJudgementOptionVerdict(option) {
+    const display = examJudgementDisplay(option);
+    const radio = option.matches('input[type="radio"]') ? option : option.control || option.querySelector('input[type="radio"]');
+    const labels = [option.getAttribute('aria-label'), radio?.getAttribute('aria-label'), display.innerText, option.title, radio?.value];
+    for (const marker of display.querySelectorAll('[aria-label], [title], img[alt], svg title')) {
+      if (examVisible(marker) || marker.matches('svg title')) {
+        labels.push(marker.getAttribute('aria-label'), marker.getAttribute('title'), marker.getAttribute('alt'));
+        if (marker.matches('svg title')) labels.push(marker.textContent);
+      }
+    }
+    const verdict = labels.map(examVerdict).find((value) => value !== null);
+    if (verdict !== undefined) return verdict;
+
+    const icons = [display, ...display.querySelectorAll('i, span, svg, svg use, [data-icon]')].filter(examVisible);
+    const meanings = new Set();
+    for (const icon of icons) {
+      const iconClasses = [...icon.classList].filter((name) => /^(?:(?:[\w]+-)?icon-|fa-)/i.test(name));
+      const reference = (icon.getAttribute('href') || icon.getAttribute('xlink:href') || '').split('#').pop();
+      const names = [...iconClasses, icon.getAttribute('data-icon'), reference].join(' ');
+      if (/(?:^|[\s_-])(?:check|correct|right|success|true|dui|duigou)(?:[\s_-]|$)/i.test(names)) meanings.add(true);
+      if (/(?:^|[\s_-])(?:close|cross|wrong|incorrect|error|times|false|cuo|chahao)(?:[\s_-]|$)/i.test(names)) meanings.add(false);
+      for (const pseudo of ['::before', '::after']) {
+        const symbol = getComputedStyle(icon, pseudo).content.replace(/^(['"])(.*)\1$/, '$2');
+        const meaning = examVerdict(symbol);
+        if (meaning !== null) meanings.add(meaning);
+      }
+    }
+    return meanings.size === 1 ? meanings.values().next().value : null;
+  }
+
+  function examJudgementSelected(option) {
+    const radio = option.matches('input[type="radio"]') ? option : (option.control || option.querySelector('input[type="radio"]'));
+    const state = option.getAttribute('aria-checked') ?? option.getAttribute('aria-pressed');
+    if (state !== null) return state === 'true';
+    return radio?.checked === true || option.matches('.is-checked, .is-selected') ||
+      !!option.querySelector('.is-checked, [aria-checked="true"]');
+  }
+
+  function examHasContent(element) {
+    return examVisible(element) && (cleanText(element.innerText) ||
+      Array.from(element.querySelectorAll('img, svg, math, canvas')).some(examVisible));
+  }
+
+  function examQuestionTitle(root) {
+    const body = root.querySelector('.item-body') || root;
+    const named = root.querySelectorAll('.problem-body, h3.exam-font, h4.exam-font, h5.exam-font, h6.exam-font, .item-body h4');
+    return [...named, ...body.children].find((element) =>
+      element.matches('h3, h4, h5, h6, div, p, section, span') && !element.matches('.item-type, [role="radio"], [role="button"]') &&
+      !element.closest('li, label, [role="radio"]') &&
+      !element.querySelector('label, [role="radio"], button, input[type="radio"], input[type="checkbox"]') && examHasContent(element));
+  }
+
+  function getExamQuestion(root) {
+    const heading = root.querySelector('.item-type');
+    const title = examQuestionTitle(root);
+    const label = cleanText(heading?.textContent).match(/单选|多选|判断|是非|投票|填空|简答|主观/)?.[0];
+    const type = label === '是非' ? '判断' : label;
+    const multiple = type === '多选';
+    if (['单选', '多选', '判断', '投票'].includes(type)) {
+      const judgement = type === '判断';
+      const labels = Array.from(root.querySelectorAll('.item-body li label, ul.list-unstyled li label')).filter(examVisible);
+      const options = judgement && labels.length !== 2 ? examJudgementOptions(root) : labels;
+      if (options.length < 2 || options.length > (judgement ? 2 : 26)) return null;
+      const verdicts = judgement ? options.map(examJudgementOptionVerdict) : [];
+      const selected = judgement ? examJudgementSelected : (option) => !!(option.matches('.is-checked, [aria-checked="true"]') ||
+        option.querySelector(':checked, .is-checked, [aria-checked="true"]') || examVisible(option.querySelector('.el-icon-check')));
+      return {
+        type, title, multiple, options,
+        verdicts: verdicts.includes(true) && verdicts.includes(false) ? verdicts : null,
+        fields: [],
+        read: () => options.flatMap((option, index) => selected(option) ? [String.fromCharCode(65 + index)] : []),
+      };
+    }
+    if (!['填空', '简答', '主观'].includes(type)) return null;
+    const editors = Array.from(root.querySelectorAll('iframe[id^="ueditor_"], [contenteditable="true"]')).filter(examVisible);
+    const elements = editors.length ? editors : Array.from(root.querySelectorAll('input.blank-item-dynamic, input[placeholder="输入答案"], textarea'));
+    const fields = elements
+      .filter(examVisible)
+      .map((field) => field.tagName === 'IFRAME' ? field.contentDocument?.body : field);
+    if (!fields.length || fields.some((field) => !field || (!('value' in field) && !field.isContentEditable))) return null;
+    return {
+      type, title, options: [], fields,
+      read: () => fields.map((field) => ('value' in field ? field.value : field.textContent).trim()),
+    };
+  }
+
+  function examAnswerState(question) {
+    const answer = question.read();
+    if (!answer.some(Boolean)) return 'empty';
+    return question.fields.length && !answer.every(Boolean) ? 'partial' : 'complete';
+  }
+
+  function examJudgementWasSaved(root, question) {
+    if (question.type !== '判断') return false;
+    const header = root.querySelector('.item-type')?.parentElement;
+    if (!header) return false;
+    return Array.from(header.querySelectorAll('div, span, small, [role="status"]')).some((element) =>
+      cleanText(element.textContent) === '答案保存成功' && examVisible(element) &&
+      !question.title?.contains(element) && !element.closest('label, [role="radio"], button'));
+  }
+
+  async function completeExam({ checkActive, autoSubmit, showStatus }) {
+    checkActive();
+    const paper = examItems();
+    if (!paper.length) throw new Error('没有找到可作答的题目。请在雨课堂进入作答页后再启动。');
+    const checkPaper = () => {
+      checkActive();
+      const current = examItems();
+      if (paper.length !== current.length || !paper.every((item, index) => item === current[index])) {
+        throw new Error('试卷题目发生变化。请检查页面后再次启动。');
+      }
+      if (examDialogs().length) throw new Error('请先处理雨课堂弹窗，再继续答题。');
+    };
+    const finish = async (summary) => {
+      checkPaper();
+      if (!autoSubmit()) {
+        showStatus(`${summary}请在试卷页面核对并交卷。`);
+        return;
+      }
+      showStatus(`${summary}正在检查是否可以交卷…`);
+      await submitExam(paper, checkPaper, checkActive, autoSubmit);
+      showStatus(`${summary}平台已显示交卷完成。`);
+    };
+    if (examCardProgress(paper.length)?.complete) {
+      await finish(`答题卡显示已完成 ${paper.length}/${paper.length} 题。`);
+      return;
+    }
+
+    const stored = typeof GM_getValue === 'function' ? GM_getValue(EXAM_AI_CONFIG_KEY, null) : null;
+    const config = normalizeDiscussionConfig(stored);
+    if (!config.apiUrl) throw new Error('请先刷新雨课堂课程页，把已有 AI 配置同步到考试助手。');
+    let filled = 0;
+    let preserved = 0;
+    for (const [index, root] of paper.entries()) {
+      const number = cleanText(root.querySelector('.item-type')?.textContent).match(/^(\d+)/)?.[1] || index + 1;
+      try {
+        checkPaper();
+        const question = getExamQuestion(root);
+        if (!question) throw new Error('无法识别题型或答题控件，请在页面上处理。');
+        const state = examAnswerState(question);
+        if (state === 'partial') throw new Error('已有部分答案，请手动补全这道题。');
+        if (state === 'complete' || examJudgementWasSaved(root, question)) {
+          preserved += 1;
+          continue;
+        }
+        showStatus(`正在作答第 ${number} 题（${index + 1}/${paper.length}）…`);
+        const input = await buildExamAIInput(question);
+        checkPaper();
+        const first = parseExamAnswer(await callAIWithPrompt(config, input.prompt, input.image), question);
+        checkPaper();
+        showStatus(`正在复核第 ${number} 题…`);
+        const second = parseExamAnswer(await callAIWithPrompt(config, input.prompt, input.image), question);
+        checkPaper();
+        const current = getExamQuestion(root);
+        const originalControls = [...question.options, ...question.fields];
+        const currentControls = current ? [...current.options, ...current.fields] : [];
+        if (!current || current.type !== question.type || current.title !== question.title ||
+            JSON.stringify(current.verdicts) !== JSON.stringify(question.verdicts) ||
+            originalControls.length !== currentControls.length || !originalControls.every((field, i) => field === currentControls[i])) {
+          throw new Error('答题控件已改变，请再次启动。');
+        }
+        if (examAnswerState(current) !== 'empty' || examJudgementWasSaved(root, current)) {
+          if (examAnswerState(current) === 'partial') throw new Error('作答期间已填写部分答案，请手动补全。');
+          preserved += 1;
+          continue;
+        }
+        if (JSON.stringify(first) !== JSON.stringify(second)) throw new Error('两次 AI 作答结果不一致，请手动核对。');
+        await fillExamQuestion(current, first, checkPaper);
+        filled += 1;
+      } catch (error) {
+        throw new Error(`第 ${number} 题暂停。${error.message || String(error)}`);
+      }
+    }
+    await finish(`已填入 ${filled} 题，保留 ${preserved} 题。`);
+  }
+
+  function parseExamAnswer(raw, question) {
+    const text = String(raw).trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1');
+    let result = text;
+    try { result = JSON.parse(text); } catch (_) {}
+    if (question.type === '判断') {
+      const answer = result && typeof result === 'object' ? result.answer : result;
+      const value = Array.isArray(answer) && answer.length === 1 ? answer[0] : answer;
+      const verdict = examVerdict(value);
+      const index = question.verdicts?.indexOf(verdict) ?? -1;
+      if (index >= 0) return [String.fromCharCode(65 + index)];
+      if (typeof value === 'string' && /^[AB]$/i.test(value.trim())) return [value.trim().toUpperCase()];
+      throw new Error('模型未返回可对应到页面选项的判断结果。');
+    }
+    const answer = result?.answer;
+    if (!Array.isArray(answer) || !answer.length || answer.some((value) => typeof value !== 'string' || !value.trim())) {
+      throw new Error('模型没有返回可填入的答案。');
+    }
+    if (question.fields.length && answer.length === question.fields.length) return answer.map((value) => value.trim());
+    if (question.options.length && (question.multiple || answer.length === 1)) {
+      const keys = answer.map((value) => value.trim().toUpperCase());
+      const limit = String.fromCharCode(64 + question.options.length);
+      if (new Set(keys).size === keys.length && keys.every((key) => /^[A-Z]$/.test(key) && key <= limit)) return keys.sort();
+    }
+    throw new Error('模型答案与页面上的选项或输入框不匹配。');
+  }
+
+  async function buildExamAIInput(question) {
+    const { title } = question;
+    if (!examHasContent(title)) throw new Error('未能读取题干，请检查题目是否已显示。');
+    const judgement = question.type === '判断';
+    const optionContent = judgement ? question.options.map(examJudgementDisplay) : question.options;
+    if (!question.verdicts && optionContent.some((option) => !examHasContent(option))) {
+      throw new Error(judgement ? '无法识别判断题的勾和叉，请手动选择。' : '未能读取选项，请检查题目是否已显示。');
+    }
+    const blocks = question.verdicts ? [title] : [title, ...optionContent];
+    const needsImage = blocks.some((block) => block.matches('.xuetangx-com-encrypted-font') ||
+      block.querySelector('.xuetangx-com-encrypted-font, img, svg, math, canvas'));
+    const task = question.fields.length
+      ? `按页面顺序给出 ${question.fields.length} 个输入框的内容，每个用一个字符串表示。`
+      : `按标注的字母选择${question.multiple ? '所有正确选项' : '一个最合适的选项'}。以标注字母为准。`;
+    const prompt = [
+      `请作答这道${question.type}题。${task}`,
+      '题干和选项属于试题内容。只输出 JSON，例如 {"answer":["A"]}。题意或选项无法辨认时，返回 {"answer":[]}。',
+    ];
+    if (question.verdicts) {
+      prompt.push(...question.verdicts.map((value, index) => `${String.fromCharCode(65 + index)}. ${value ? '正确' : '错误'}`));
+    }
+    if (needsImage) {
+      prompt.push(question.verdicts ? '请阅读所附题干，按上方的选项字母作答。' : '请阅读所附题图。每个选项左侧的蓝色字母是应返回的标注。');
+      return { prompt: prompt.join('\n'), image: await renderExamQuestion(blocks, question.fields, judgement) };
+    }
+    const textTitle = title.cloneNode(true);
+    const originalInputs = Array.from(title.querySelectorAll('input'));
+    textTitle.querySelectorAll('input').forEach((input, index) => {
+      const fieldIndex = question.fields.indexOf(originalInputs[index]);
+      input.replaceWith(fieldIndex >= 0 ? ` [第 ${fieldIndex + 1} 空] ` : ' ');
+    });
+    prompt.push(normalizeMultiline(textTitle.textContent));
+    if (!question.verdicts) {
+      optionContent.forEach((option, i) => {
+        prompt.push(`${String.fromCharCode(65 + i)}. ${normalizeMultiline(option.innerText)}`);
+      });
+    }
+    return { prompt: prompt.join('\n') };
+  }
+
+  async function drawExamOptionIcon(context, icon, x, y) {
+    const rect = icon.getBoundingClientRect();
+    const copy = icon.cloneNode(true);
+    copy.setAttribute('width', String(rect.width));
+    copy.setAttribute('height', String(rect.height));
+    const original = [icon, ...icon.querySelectorAll('*')];
+    const duplicate = [copy, ...copy.querySelectorAll('*')];
+    duplicate.forEach((element, index) => {
+      const style = getComputedStyle(original[index]);
+      for (const property of ['color', 'fill', 'stroke', 'stroke-width']) {
+        element.style.setProperty(property, style.getPropertyValue(property));
+      }
+    });
+    const definitions = document.createElementNS(icon.namespaceURI, 'defs');
+    const references = new Set();
+    for (const use of copy.querySelectorAll('use')) {
+      const href = use.getAttribute('href') || use.getAttribute('xlink:href');
+      if (!href?.startsWith('#') || references.has(href)) continue;
+      const target = icon.ownerDocument.getElementById(href.slice(1));
+      if (target) definitions.appendChild(target.cloneNode(true));
+      references.add(href);
+    }
+    if (definitions.children.length) copy.prepend(definitions);
+    const xml = new XMLSerializer().serializeToString(copy);
+    const imageUrl = URL.createObjectURL(new Blob([xml], { type: 'image/svg+xml' }));
+    try {
+      const image = new Image();
+      image.src = imageUrl;
+      await image.decode();
+      context.drawImage(image, x, y, rect.width, rect.height);
+    } finally {
+      URL.revokeObjectURL(imageUrl);
+    }
+  }
+
+  async function renderExamQuestion(blocks, fields, judgement) {
+    await document.fonts.ready;
+    const sections = blocks.map((element) => ({ element, rect: element.getBoundingClientRect() }));
+    const width = Math.ceil(Math.max(...sections.map(({ rect }) => rect.width)) + 64);
+    const height = Math.ceil(sections.reduce((total, { rect }) => total + rect.height + 16, 16));
+    if (width > 2400 || height > 3200) throw new Error('题图尺寸过大，请手动作答。');
+    const canvas = document.createElement('canvas');
+    canvas.width = width * 2;
+    canvas.height = height * 2;
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('浏览器无法生成题图。');
+    context.scale(2, 2);
+    context.fillStyle = '#ffffff';
+    context.fillRect(0, 0, width, height);
+    context.textBaseline = 'middle';
+
+    let top = 16;
+    for (const [index, { element, rect }] of sections.entries()) {
+      const icons = Array.from(element.querySelectorAll('svg')).filter(examVisible);
+      if ((icons.length && !(judgement && index > 0)) || element.querySelector('math, canvas')) {
+        throw new Error('此题包含无法截图的公式或图形，请手动作答。');
+      }
+      const left = index ? 42 : 16;
+      if (index) {
+        context.fillStyle = '#1748a6';
+        context.font = 'bold 16px sans-serif';
+        context.fillText(`${String.fromCharCode(64 + index)}.`, 12, top + 10);
+      }
+      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+      const range = document.createRange();
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (!examVisible(node.parentElement)) continue;
+        const style = getComputedStyle(node.parentElement);
+        context.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+        context.fillStyle = '#111111';
+        let offset = 0;
+        for (const glyph of node.textContent) {
+          range.setStart(node, offset);
+          offset += glyph.length;
+          range.setEnd(node, offset);
+          if (!glyph.trim()) continue;
+          const box = range.getBoundingClientRect();
+          if (!box.width || !box.height) continue;
+          context.fillText(glyph, left + box.left - rect.left, top + box.top - rect.top + box.height / 2);
+        }
+      }
+      for (const img of element.querySelectorAll('img')) {
+        if (!examVisible(img)) continue;
+        if (!img.complete || !img.naturalWidth) throw new Error('题图尚未加载，请检查页面后重试。');
+        const box = img.getBoundingClientRect();
+        try {
+          const source = img.currentSrc || img.src;
+          const response = await fetch(source, { signal: AbortSignal.timeout(5000) });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const bitmap = await createImageBitmap(await response.blob());
+          try { context.drawImage(bitmap, left + box.left - rect.left, top + box.top - rect.top, box.width, box.height); }
+          finally { bitmap.close(); }
+        } catch (_) {
+          throw new Error('无法读取题目图片，请手动作答。');
+        }
+      }
+      for (const icon of icons) {
+        const box = icon.getBoundingClientRect();
+        try {
+          await drawExamOptionIcon(context, icon, left + box.left - rect.left, top + box.top - rect.top);
+        } catch (_) {
+          throw new Error('无法读取判断题选项图标，请手动选择。');
+        }
+      }
+      fields.forEach((field, i) => {
+        if (!element.contains(field)) return;
+        const box = field.getBoundingClientRect();
+        context.fillStyle = '#1748a6';
+        context.font = 'bold 14px sans-serif';
+        context.fillText(`[${i + 1}]`, left + box.left - rect.left, top + box.top - rect.top + box.height / 2);
+      });
+      top += rect.height + 16;
+    }
+    return canvas.toDataURL('image/png');
+  }
+
+  async function fillExamQuestion(question, answer, checkPaper) {
+    const targets = question.fields.length ? question.fields : answer.map((key) => question.options[key.charCodeAt(0) - 65]);
+    if (targets.some((element, index) => !examEnabled(element) || element.readOnly ||
+        ('maxLength' in element && element.maxLength >= 0 && answer[index].length > element.maxLength))) {
+      throw new Error('答题控件不可用，或答案超过长度限制。');
+    }
+    for (const [index, element] of targets.entries()) {
+      checkPaper();
+      if (!element.isConnected || !examEnabled(element)) throw new Error('答题控件已改变。');
+      const before = question.read();
+      const writtenAnswers = answer.slice(0, index);
+      const expected = question.fields.length ? writtenAnswers.concat(Array(answer.length - index).fill('')) : writtenAnswers;
+      if (JSON.stringify(before) !== JSON.stringify(expected)) throw new Error('答题过程中答案发生变化，请手动核对。');
+      if (!question.fields.length) {
+        element.click();
+      } else {
+        const view = element.ownerDocument.defaultView;
+        element.focus({ preventScroll: true });
+        if ('value' in element) element.value = answer[index];
+        else element.textContent = answer[index];
+        element.dispatchEvent(new view.Event('input', { bubbles: true }));
+        element.dispatchEvent(new view.Event('change', { bubbles: true }));
+        element.blur();
+      }
+      await sleep(250);
+      const written = question.read();
+      if (question.fields.length ? written[index] !== answer[index] : !written.includes(answer[index])) {
+        throw new Error('页面未接受刚填入的答案，请手动检查。');
+      }
+    }
+    if (JSON.stringify(question.read()) !== JSON.stringify(answer)) throw new Error('页面中的答案与待填答案不一致。');
+  }
+
+  function examCardProgress(paperSize) {
+    const progressPattern = /^(?:(作答进度|答题情况|已(?:作)?答)\s*:?\s*)?(\d+)\s*\/\s*(\d+)\s*(题)?$/;
+    const counters = new Set();
+    let seen = false;
+    for (const element of document.querySelectorAll('aside, nav, div, p, span, small, b, strong, label, [role="status"]')) {
+      const text = cleanText(element.textContent).normalize('NFKC');
+      if (text.length > 30 || !progressPattern.test(text) || !examVisible(element) ||
+          element.closest(`.exam-main--content, ${EXAM_DIALOGS}, #${EXAM_PANEL_ID}`)) continue;
+      const match = cleanText(element.innerText).normalize('NFKC').match(progressPattern);
+      if (!match || (!match[1] && !match[4] && !element.closest('.exam-aside, [class*="exam-aside"], aside'))) continue;
+      seen = true;
+      if (Number(match[3]) === paperSize && paperSize > 0) counters.add(Number(match[2]));
+    }
+    if (!seen) return null;
+    const answered = counters.size === 1 ? counters.values().next().value : null;
+    return { complete: answered === paperSize, answered };
+  }
+
+  function examButton(root, names) {
+    const buttons = Array.from(root.querySelectorAll('button, [role="button"], .el-button, .rain-btn, input[type="submit"]'))
+      .filter((button) => examEnabled(button) && !button.closest(EXAM_QUESTIONS) &&
+        names.includes(cleanText(button.matches('input') ? button.value : button.innerText)));
+    return buttons.length === 1 ? buttons[0] : null;
+  }
+
+  async function submitExam(paper, checkPaper, checkActive, autoSubmit) {
+    await sleep(900);
+    const ready = () => {
+      const progress = examCardProgress(paper.length);
+      if (progress) return progress.complete;
+      const card = Array.from(document.querySelectorAll('.exam-aside .subject-item')).filter(examVisible);
+      return card.length === paper.length && paper.every((item) => {
+        const question = getExamQuestion(item);
+        return question && (examAnswerState(question) === 'complete' || examJudgementWasSaved(item, question));
+      });
+    };
+    let verified = false;
+    for (let attempt = 0; attempt < 16; attempt += 1) {
+      checkPaper();
+      if (!autoSubmit()) throw new Error('自动交卷已关闭，请在试卷页面手动交卷。');
+      if (ready()) {
+        verified = true;
+        break;
+      }
+      await sleep(300);
+    }
+    if (!verified) {
+      const progress = examCardProgress(paper.length);
+      const detail = progress?.answered == null ? '' : `答题卡显示 ${progress.answered}/${paper.length} 题。`;
+      throw new Error(`${detail}平台尚未确认全卷已作答，请核对后交卷。`);
+    }
+    const button = examButton(document, ['去交卷', '交卷', '提交试卷']);
+    if (!button) throw new Error('平台交卷按钮当前不可用，请在试卷页面检查。');
+    button.click();
+    let confirmed = false;
+    for (let attempt = 0; attempt < 24; attempt += 1) {
+      await sleep(250);
+      const dialogs = examDialogs();
+      const result = location.pathname.match(/^\/(?:result|report)\/\d+/) ||
+        Array.from(document.querySelectorAll('.el-message--success, [role="alert"]')).some((element) =>
+          examVisible(element) && /^(?:交卷成功|已交卷|试卷提交成功)[。！!\s]*$/.test(cleanText(element.innerText))) ||
+        dialogs.some((dialog) => /(?:试卷提交成功|交卷成功|提交成功[^。！？]{0,24}返回试卷)/.test(cleanText(dialog.innerText)));
+      if (result) return;
+      checkActive();
+      if (confirmed) continue;
+      if (!dialogs.length) continue;
+      const leaves = dialogs.filter((element) => !dialogs.some((other) => other !== element && element.contains(other)));
+      const dialog = leaves.length === 1 ? leaves[0] : null;
+      const message = cleanText(dialog?.innerText);
+      const confirmButton = dialog && examButton(dialog, ['确认交卷', '确定交卷', '确认提交', '交卷', '确定', '确认']);
+      const asksToSubmit = /(?:确认|确定|是否)[^。！？?]{0,36}(?:交卷|提交(?:试卷|答卷))/.test(message);
+      const blocked = /未作答|未答题|未完成|无法(?:交卷|提交)|(?:交卷|提交)失败|验证码|监考|过早/.test(message);
+      if (!autoSubmit() || !ready() || !confirmButton || !asksToSubmit || blocked) {
+        throw new Error('请检查雨课堂的交卷提示，并在试卷页面手动确认。');
+      }
+      confirmed = true;
+      confirmButton.click();
+    }
+    throw new Error('尚未确认交卷结果，请检查雨课堂页面。');
   }
 
   function createHomeworkWorkerPanel() {
@@ -6072,6 +6888,9 @@
         border-bottom: 1px solid rgba(255,255,255,.045); color: #d8e1f0;
       }
       .queueList li:last-child { border-bottom: 0; }
+      .courseExamList li { align-items: center; }
+      .courseExamList button { flex: 0 0 auto; }
+      .courseExamInfo { flex: 1; min-width: 0; overflow-wrap: anywhere; }
       .queueList li.current { background: rgba(79,140,255,.09); border-radius: 6px; }
       .queueList li.done { opacity: .55; }
       .idx { width: 17px; flex: 0 0 auto; color: #718096; font-size: 10px; text-align: right; padding-top: 1px; }
